@@ -9,7 +9,7 @@ Other keys (cache, format, rescan, mpcdec) are options of the program and ignore
 
 Each source is mounted at /mnt/audio-format-vfs/<name> by audio-format-vfs@<name>.service
 (all PartOf audio-format-vfs.target). /mnt/audio-format-vfs itself is a plain folder: add it
-to your player's library once; new sources appear below it.
+to a music library once; new sources appear below it.
 
 Names: <mount>-<parent>-<folder>, lower case, spaces as "_": the last part of the mount point the
 source lives on ("root" for /), the folder holding the source (left out when that is the mount
@@ -179,10 +179,10 @@ def load_names(conf_paths):
 
 def sources(store=False):
     """([(name, path, optional)] in list order, names file present). A name, once derived, is kept
-    in NAMES (by `sync` only): it is part of every path the player stores, so it must not change
+    in NAMES (by `sync` only): it is part of every path a music library stores, so it must not change
     when a share is offline at the moment, or when another source is removed (a -2 suffix would
     shift). Names of removed sources stay reserved, so a later source never takes over their paths
-    in the player (delete the line in NAMES to free one)."""
+    there (delete the line in NAMES to free one)."""
     conf = read_conf()
     stored, used, have_file = load_names({p for p, _ in conf})
     res, new = [], []
@@ -305,8 +305,8 @@ def main():
         if not lk:
             return                              # the guard's prune while a sync runs: skip
     if cmd == 'sync' and not os.path.exists(NAMES) and units():
-        sys.exit(f'{NAMES} is missing, but instances exist: restore it (their names are part of your '
-                 f"player's paths), or stop and disable them by hand (systemctl disable --now, then "
+        sys.exit(f'{NAMES} is missing, but instances exist: restore it (your music library knows '
+                 f"the files by these names), or stop and disable them by hand (systemctl disable --now, then "
                  f"reset-failed) before a fresh sync")
     src, have_names = sources(store=(cmd == 'sync'))
     if cmd in ('list', 'sync') and os.geteuid() == 0:   # /run is root's; 'list' also works without

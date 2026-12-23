@@ -15,7 +15,7 @@ ExecStartPre=-/bin/sh -c 'if grep -q " /mnt/audio-format-vfs/%i " /proc/self/mou
 ExecStart=/usr/local/bin/audio-format-vfs-sources exec %i
 # Type=simple counts as started at once; wait (up to 60 s) until the mount is there (read from
 # mountinfo: `mountpoint` would stat the mount and hang on a frozen daemon), so units
-# ordered after this one (your player, via a drop-in: see the README) find it mounted.
+# ordered after this one (a media server, via a drop-in: see the README) find it mounted.
 ExecStartPost=/bin/sh -c 'for i in $(seq 60); do grep -q " /mnt/audio-format-vfs/%i " /proc/self/mountinfo && exit 0; kill -0 $$MAINPID 2>/dev/null || exit 1; sleep 1; done; exit 1'
 ExecStopPost=-/bin/sh -c 'if grep -q " /mnt/audio-format-vfs/%i " /proc/self/mountinfo; then exec /bin/fusermount3 -uz /mnt/audio-format-vfs/%i; fi'
 Restart=always

@@ -143,8 +143,8 @@ static int is_image(const char *n)
 }
 
 /* Errors that are a property of the entry, not of the moment. Anything else (a network share going
- * away, a disk error) means "don't know" and must reach the player as an error: told that a file
- * doesn't exist, it would drop it from its library. */
+ * away, a disk error) means "don't know" and must reach the reader as an error: told that a file
+ * doesn't exist, a music library would drop it. */
 static int entry_gone(int e)
 {
     return e == ENOENT || e == ELOOP || e == EACCES || e == EPERM || e == ENAMETOOLONG || e == ENOTDIR;
@@ -2024,7 +2024,8 @@ static enum ptype resolve(const char *path, char *src, size_t srclen, struct sta
 /* ------------------------------------------------------------------ FUSE operations */
 
 /* Track folder = folder with presented files. Its parent's extras are shown in it too (unless it
- * has a file of the same name), so covers/booklets next to Stereo/ and Multi-channel/ reach the player.
+ * has a file of the same name), so covers/booklets next to Stereo/ and Multi-channel/ are found by programs that only
+ * look next to the tracks.
  * -1: could not be read. */
 static int has_tracks(const char *dir)
 {
