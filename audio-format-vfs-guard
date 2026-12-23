@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Recover audio-format-vfs mounts that hang. Run every 2 minutes by
+audio-format-vfs-guard.timer.
+
+systemd already restarts an instance that crashes, and one whose source is offline waits for it. This covers what systemd can't see: an instance that is alive but whose calls
+never return, or a mount point left as "Transport endpoint is not connected".
+
+Per source (list from audio-format-vfs-sources):
+  * probe in a child process with a timeout (a hung FUSE call can only hang the child): the mount
+    lists, and one presented file reads 64 KiB from its middle (a real decode; a file that is
+    refused, e.g. a damaged one, is skipped)
+  * after FAILS_NEEDED consecutive failed runs: abort only this instance's FUSE connection (its id
+    is read from /proc/self/mountinfo: `mountpoint -d` or stat() would hang on a frozen mount;
+    other FUSE mounts are never touched), then restart the instance
+  * at most one restart per RESTART_GAP; hourly after GIVE_UP_AFTER failed attempts
+
+Messages go to stdout (the journal: journalctl -u audio-format-vfs-guard). State between runs:
+/run/audio-format-vfs-guard.json. Flag: --dry-run.
+"""
+import fcntl, json, os, subprocess, sys, time, traceback
+
+ROOT = '/mnt/audio-format-vfs'
+SOURCES_CMD = ['/usr/local/bin/audio-format-vfs-sources', 'list']   # PREFIX set by make install
+LAST = '/run/audio-format-vfs.sources'       # the last good source list
+LOCK = '/run/audio-format-vfs-guard.lock'
+STATE = '/run/audio-format-vfs-guard.json'
+PRUNE_LAST = '/run/audio-format-vfs-guard.prune'   # last prune output (logged only when it changes)
+
+PROBE_TIMEOUT = 45
+FAILS_NEEDED = 2
+STARTUP_GRACE = 120
+RESTART_GAP = 600
+GIVE_UP_AFTER = 3
+SLOW_GAP = 3600
+MOUNT_WAIT = 120
+
+DRY = '--dry-run' in sys.argv
+
+PROBE = r'''
+import errno, os, sys, time
+mount = sys.argv[1]
+VEXT = (".wav", ".dsf")
+TRIES = 5
+GONE = (errno.ENOTCONN, errno.ECONNABORTED)      # the connection to the daemon is dead
+t0 = time.monotonic()
+try:
+    os.listdir(mount)
+except OSError as e:
+    if e.errno in GONE:
+        raise
+    print(f"answers with an error: {e.strerror}"); sys.exit(3)
+refused, seen = 0, 0
+for d, dirs, fs in os.walk(mount):
+    dirs.sort()
+    seen += 1
+    # a large or slow tree without supported files so far: listing it is proof enough
+    if seen > 2000 or time.monotonic() - t0 > 20:
+        break
+    for f in sorted(fs):
+        if not f.lower().endswith(VEXT):
+            continue
+        path = os.path.join(d, f)
+        try:
+            size = os.path.getsize(path)
+            fd = os.open(path, os.O_RDONLY)
+            # past the page cache, or only the first run would reach the daemon's decoder
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            want, got = min(65536, size - size // 2), 0
+            while got < want:          # a read may end at a damaged spot; the next one gives the error
+                n = len(os.pread(fd, want - got, size // 2 + got))
+                if not n:
+                    sys.exit("short read")
+                got += n
+            os.close(fd)
+        except OSError as e:
+            # an error for one file is an answer (a damaged file is refused with EIO): the mount
+            # works. Only a dead connection is a failure; a hang runs into the timeout.
+            if e.errno in GONE:
+                raise
+            refused += 1
+            if refused >= TRIES:
+                print(f"mounted, the first {refused} files are refused or unreadable"); sys.exit(0)
+            continue
+        print("read " + ascii(os.path.relpath(path, mount))); sys.exit(0)
+print("mounted, no readable presented file found")
+'''
+
+
+def log(msg):
+    print(f'{time.strftime("%Y-%m-%d %H:%M:%S")} {msg}', flush=True)
+
+
+def source_answers(src):
+    """Can the source folder itself be read? In a child: a dead network share can hang."""
+    code = ('import os, sys\n'
+            'for n in os.listdir(sys.argv[1]):\n'
+            '    try: os.lstat(os.path.join(sys.argv[1], n))\n'
+            '    except (FileNotFoundError, PermissionError): pass')
+    p = subprocess.Popen([sys.executable, '-I', '-c', code, src],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        return p.wait(timeout=20) == 0
+    except subprocess.TimeoutExpired:
+        p.kill()
+        return False
+
+
+def probe(mount):
+    if fuse_connection(mount) is None:
+        return False, 'not mounted'
+    p = subprocess.Popen([sys.executable, '-I', '-c', PROBE, mount],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace')
+    try:
+        out, err = p.communicate(timeout=PROBE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        p.kill()   # a child stuck in a FUSE read stays until the connection is aborted
+        return False, f'probe hung > {PROBE_TIMEOUT}s'
+    if p.returncode == 3:      # alive, but it reports an error: see check()
+        return False, out.strip()
+    if p.returncode != 0:
+        return False, (err.strip().splitlines() or [f'exit {p.returncode}'])[-1][-200:]
+    return True, out.strip()
+
+
+def unit_state(unit):
+    r = subprocess.run(['systemctl', 'show', unit, '-p', 'ActiveState',
+                        '-p', 'ActiveEnterTimestampMonotonic'], capture_output=True, text=True)
+    kv = dict(l.split('=', 1) for l in r.stdout.splitlines() if '=' in l)
+    since = int(kv.get('ActiveEnterTimestampMonotonic') or 0) / 1e6
+    return kv.get('ActiveState') == 'active', time.monotonic() - since
+
+
+def fuse_connection(mount):
+    """Connection id of the FUSE mount at `mount`, from mountinfo (never touches the mount)."""
+    try:
+        # any mount point on the system may hold bytes that aren't UTF-8
+        for line in open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape'):
+            f = line.split(' ')
+            if f[4].replace('\\040', ' ') == mount and ' - fuse' in line:
+                return f[2].split(':')[1]
+    except OSError:
+        pass
+    return None
+
+
+def abort_connection(mount):
+    conn = fuse_connection(mount)
+    if conn:
+        path = f'/sys/fs/fuse/connections/{conn}/abort'
+        if os.path.exists(path):
+            with open(path, 'w') as f:
+                f.write('1')
+            return conn
+    return None
+
+
+def recover(unit, mount):
+    conn = abort_connection(mount)
+    log(f'aborted FUSE connection {conn} ({mount})' if conn else f'no live FUSE connection at {mount}')
+    try:
+        r = subprocess.run(['systemctl', 'restart', '--no-block', unit], capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return False, 'systemctl restart did not return'
+    if r.returncode != 0:
+        return False, f'restart failed: {r.stderr.strip()}'
+    deadline = time.time() + MOUNT_WAIT
+    detail = ''
+    while time.time() < deadline:
+        time.sleep(5)
+        ok, detail = probe(mount)
+        if ok:
+            return True, detail
+    return False, f'mount not back after {MOUNT_WAIT}s ({detail})'
+
+
+def hhmm(ts):
+    return time.strftime('%H:%M', time.localtime(ts))
+
+
+def check(name, src, s, now):
+    """One source. Returns (ok, detail); updates its state dict s in place."""
+    unit, mount = f'audio-format-vfs@{name}.service', os.path.join(ROOT, name)
+    tag = f'[{name}] '
+    active, age = unit_state(unit)
+    if not active:
+        # stopped on purpose, or the source is offline and the unit retries: keep the attempt
+        # counters (a hung instance that is restarting must still reach the give-up limit)
+        s.pop('fails', None)
+        return False, 'not running (source offline?)'
+    if s.get('offline') and not source_answers(src):     # still away: don't add another stuck probe
+        return False, 'source offline'
+    ok, detail = probe(mount)
+    if ok:
+        if s.get('offline'):
+            log(tag + f'source is back ({detail})')
+        if s.get('fails'):
+            log(tag + f'mount ok again ({detail}) after {s["fails"]} failed probe(s)')
+        s.clear()
+        return True, detail
+    if detail.startswith(('answers with an error', 'probe hung', 'not mounted')) and not source_answers(src):
+        # the source is away or hangs (share offline, server rebooting), not the daemon: a restart
+        # can't help, and the mount works again by itself once the source is back
+        if not s.get('offline'):
+            log(tag + 'source offline, waiting for it')
+        s.clear()
+        s['offline'] = True
+        return False, 'source offline'
+    if s.pop('offline', None):
+        log(tag + 'source is back, but the mount is not: ' + detail)
+    if age < STARTUP_GRACE:
+        return False, detail
+    if detail.startswith('answers with an error') and s.get('attempts', 0) >= 1:
+        return False, detail                    # it answers, and one restart didn't change that: leave it
+    s['fails'] = s.get('fails', 0) + 1
+    s.setdefault('since', now)
+    s.setdefault('attempts', 0)
+    log(tag + f'probe failed ({detail}), {s["fails"]} in a row, bad since {hhmm(s["since"])}')
+    if s['fails'] < FAILS_NEEDED:
+        return False, detail
+    gap = SLOW_GAP if s['attempts'] >= GIVE_UP_AFTER else RESTART_GAP
+    if now - s.get('last_attempt', 0) < gap:
+        return False, detail
+    if DRY:
+        log(tag + 'dry run: would abort the connection and restart ' + unit)
+        return False, detail
+    s['attempts'] += 1
+    s['last_attempt'] = now
+    log(tag + f'recovering (attempt {s["attempts"]})')
+    fixed, rdetail = recover(unit, mount)
+    since = hhmm(s['since'])
+    if fixed:
+        log(tag + f'mount back ({rdetail}), was broken since {since} ({detail})')
+        s.clear()
+        return True, rdetail
+    log(tag + f'recovery failed: {rdetail}')
+    if s['attempts'] == GIVE_UP_AFTER:
+        log(tag + f'{GIVE_UP_AFTER} restarts did not help; retrying hourly')
+    return False, detail
+
+
+def load_state():
+    try:
+        return json.load(open(STATE))
+    except Exception:
+        return {}
+
+
+def save_state(s):
+    tmp = STATE + '.tmp'
+    json.dump(s, open(tmp, 'w'), indent=1)
+    os.replace(tmp, STATE)
+
+
+def main():
+    lockfd = open(LOCK, 'w')
+    try:
+        fcntl.flock(lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return
+    try:
+        r = subprocess.run(SOURCES_CMD, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        log('source list timed out')
+        return
+    listing = r.stdout
+    if r.returncode != 0:           # e.g. a typo in the config: keep watching what runs
+        try:
+            listing = open(LAST).read()
+        except OSError:
+            pass
+    sources = [l.split('\t') for l in listing.splitlines() if l.count('\t') == 2]
+    if r.returncode == 0 and not DRY:
+        # a source removed from the config without `sync`: stop its instance instead of letting it
+        # retry forever (only on a config that parsed cleanly and has settled; see prune())
+        try:
+            pr = subprocess.run([SOURCES_CMD[0], 'prune', '--guard'], capture_output=True, text=True, timeout=60)
+            out = (pr.stdout + pr.stderr).strip()
+            try:
+                last = open(PRUNE_LAST).read()
+            except OSError:
+                last = ''
+            if out != last:                     # a standing warning is logged once, not every run
+                for line in out.splitlines():
+                    log(line)
+                with open(PRUNE_LAST, 'w') as fh:
+                    fh.write(out)
+        except subprocess.TimeoutExpired:
+            log('prune timed out')
+    state = load_state()
+    problem = r.stderr.strip()[-200:] if r.returncode != 0 else '' if sources else 'none configured'
+    if problem and state.get('_problem') != problem:
+        log(f'source list: {problem}')
+    if not sources:
+        save_state({'_problem': problem})
+        return
+    now = time.time()
+    failed = []
+    for name, kind, src in sources:
+        s = state.setdefault(name, {})
+        try:
+            ok, detail = check(name, src, s, now)
+        except Exception as e:                  # never let one source stop the guard
+            log(f'[{name}] check failed: {type(e).__name__}: {str(e)[:200]}')
+            ok, detail = False, f'guard error: {e}'
+        if not ok and kind != 'optional':
+            failed.append((name, detail))
+        save_state(state)                       # a later source may take too long
+
+    names = {n for n, _, _ in sources}
+    text = '; '.join(f'{n}: {d}' for n, d in failed)
+    if text and text != state.get('_failed'):   # said once, not every run
+        log('required source(s) not ok: ' + text)
+    new = {k: v for k, v in state.items() if k in names and v}
+    save_state(new | {'_problem': problem, '_failed': text})
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception:
+        log('crashed:\n' + traceback.format_exc())
+        sys.exit(1)

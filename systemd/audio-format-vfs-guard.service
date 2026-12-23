@@ -1,0 +1,8 @@
+[Unit]
+Description=audio-format-vfs guard: recover hung mounts
+Documentation=https://github.com/cyberdickerchen/audio-format-vfs
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/audio-format-vfs-guard
+TimeoutStartSec=15min

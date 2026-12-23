@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Source folders of audio-format-vfs: one audio-format-vfs instance per source folder.
+
+Config /etc/audio-format-vfs/audio-format-vfs.conf, one source per line ('#' comments):
+    source   = /srv/music/Lossy                # must be there
+    optional = /mnt/nas/Music/More             # may be offline (e.g. a network share)
+Other keys (cache, format, rescan, mpcdec) are options of the program and ignored here.
+
+Each source is mounted at /mnt/audio-format-vfs/<name> by audio-format-vfs@<name>.service
+(all PartOf audio-format-vfs.target). /mnt/audio-format-vfs itself is a plain folder: add it
+to your player's library once; new sources appear below it.
+
+Names: <mount>-<parent>-<folder>, lower case, spaces as "_": the last part of the mount point the
+source lives on ("root" for /), the folder holding the source (left out when that is the mount
+point) and the source folder (left out when the source is the mount point); -2, -3 only on a
+remaining clash, in list order (so append new sources at the end, never reorder).
+    /mnt/usb_ssd/Music/Lossy -> usb_ssd-music-lossy
+    /srv/music/Lossy (on /)  -> root-music-lossy
+
+Never stats a source (a hung network share would hang us): names come from the path text and
+/proc/self/mountinfo and /etc/fstab only.
+
+  audio-format-vfs-sources list           name, required|optional, path (also writes /run/audio-format-vfs.sources)
+  audio-format-vfs-sources prune [--guard]  stop instances of sources no longer listed (--guard: carefully)
+  audio-format-vfs-sources sync           enable+start the instances, stop+disable removed ones
+  audio-format-vfs-sources exec <name>    (ExecStart of audio-format-vfs@.service)
+"""
+import fcntl, glob, os, re, subprocess, sys, time, unicodedata
+
+CONF = '/etc/audio-format-vfs/audio-format-vfs.conf'
+RUN = '/run/audio-format-vfs.sources'
+LOCKFILE = '/run/audio-format-vfs-sources.lock'
+CONF_SETTLE = 60     # s: the guard prunes only on a config unchanged that long
+NAMES = '/etc/audio-format-vfs/names'   # name TAB path, written once a name is derived (root only)
+ROOT = '/mnt/audio-format-vfs'
+BIN = '/usr/local/bin/audio-format-vfs'
+OPTS = ['-f', '-o', 'ro,allow_other']
+NAME_OK = re.compile(r'[a-z0-9_][a-z0-9_.-]{0,199}')   # systemd instance + folder name, <= 200
+
+
+def unescape(s):
+    return re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), s)
+
+
+def mountinfo_points():
+    """Mount points as mountinfo has them. Any of them may hold bytes that aren't UTF-8."""
+    with open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape') as f:
+        return {unescape(l.split(' ')[4]) for l in f}
+
+
+def mount_points():
+    """Mount points from mountinfo, plus /etc/fstab: a network share that is offline right now is
+    not in mountinfo, and its source's name must not change while it is away."""
+    mps = {os.path.normpath(m) for m in mountinfo_points()}
+    try:
+        for l in open('/etc/fstab', encoding='utf-8', errors='surrogateescape'):
+            f = l.split()
+            if len(f) >= 2 and not f[0].startswith('#') and f[1].startswith('/'):
+                mps.add(os.path.normpath(unescape(f[1])))      # 'mnt/data/' -> '/mnt/data'
+    except OSError:
+        pass
+    return mps
+
+
+def mount_of(path):
+    best = '/'
+    for mp in mount_points():
+        if mp != '/' and (path == mp or path.startswith(mp + '/')) and len(mp) > len(best):
+            best = mp
+    return best
+
+
+def name_part(s):
+    """Lower case, spaces as _, accents dropped; letters of other scripts can't be kept, so a part
+    that loses any gets a short hash of the original (so 'Rock 日本' and 'Rock 中国' differ)."""
+    s = s.strip().lower().replace(' ', '_')
+    a = ''.join(c for c in unicodedata.normalize('NFKD', s) if not unicodedata.combining(c))
+    lost = any(unicodedata.category(c).startswith('L') and not ('a' <= c <= 'z') for c in a)
+    a = re.sub(r'[^a-z0-9_.-]', '_', a)
+    if lost:
+        import hashlib
+        keep = re.sub(r'_+', '_', a).strip('_')
+        a = (keep + '_' if re.search(r'[a-z0-9]', keep) else '') + 'x' + hashlib.sha1(s.encode()).hexdigest()[:8]
+    return a
+
+
+def read_conf():
+    out = []
+    try:
+        lines = open(CONF, encoding='utf-8-sig').read().splitlines()
+    except UnicodeDecodeError:
+        sys.exit(f'{CONF}: not UTF-8 text; save it as UTF-8')
+    except OSError as e:
+        sys.exit(f'{CONF}: {e.strerror}: list your source folders there (see the example config)')
+    for raw in lines:
+        line = re.sub(r'(^|\s)#.*$', '', raw).strip()   # comment: '#' at the start or after whitespace
+        if not line:
+            continue
+        key, _, val = line.partition('=')
+        key, val = key.strip().lower(), val.strip()
+        if key in ('cache', 'format', 'rescan', 'mpcdec'):
+            continue   # audio-format-vfs options
+        if key not in ('source', 'optional') or not val.startswith('/'):
+            sys.exit(f'{CONF}: bad line: {raw.strip()}')
+        val = os.path.normpath('/' + val.lstrip('/'))      # normpath keeps a leading '//'
+        if val == '/' or val == ROOT or ROOT.startswith(val + '/') or val.startswith(ROOT + '/'):
+            sys.exit(f'{CONF}: a source must not contain or be inside {ROOT}: {val}')
+        for other, _ in out:
+            if other == val:
+                sys.exit(f'{CONF}: source listed twice: {val}')
+            if val.startswith(other + '/') or other.startswith(val + '/'):
+                sys.exit(f'{CONF}: sources must not be inside each other: {other} and {val}')
+        out.append((val, key == 'optional'))
+    return out
+
+
+def derive_name(path):
+    mp = mount_of(path)
+    mname = 'root' if mp == '/' else name_part(os.path.basename(mp))
+    # <mount>-<parent>-<folder>; the parent is left out when it is the mount
+    # point itself, the folder when the source is the mount point
+    parts = [mname]
+    if path != mp:
+        parent = os.path.dirname(path)
+        if parent != mp and parent != '/':
+            parts.append(name_part(os.path.basename(parent)))
+        parts.append(name_part(os.path.basename(path)))
+    name = re.sub(r'[^a-z0-9_.-]', '_', '-'.join(parts)).lstrip('.-')[:190]   # room for -N
+    return name if NAME_OK.fullmatch(name) else 'source'
+
+
+def stored_name_ok(n):
+    """Names stored by any version (or edited by hand) that still work as a systemd instance and a
+    folder name. Stricter rules apply only to names derived now."""
+    return re.fullmatch(r'[A-Za-z0-9_.:-]{1,200}', n) is not None and n not in ('.', '..')
+
+
+def load_names(conf_paths):
+    """{path: name} from NAMES, plus the set of every stored name (all stay reserved). A missing
+    file is empty; an unreadable one is an error (deriving the names again could change them)."""
+    rows = []
+    try:
+        with open(NAMES, encoding='utf-8') as f:
+            for line in f:
+                n, _, pth = line.rstrip('\r\n').partition('\t')
+                if not (n and pth):
+                    continue
+                if not stored_name_ok(n):
+                    print(f'{NAMES}: ignored bad name {n!r} (allowed: A-Z a-z 0-9 _ . : -)', file=sys.stderr)
+                    continue
+                rows.append((n, pth))
+    except FileNotFoundError:
+        return {}, set(), False
+    except UnicodeDecodeError:
+        sys.exit(f'{NAMES}: not UTF-8 text; save it as UTF-8')
+    except OSError as e:
+        sys.exit(f'{NAMES}: {e.strerror}')
+    by_name, by_path = {}, {}
+    for n, pth in rows:
+        by_name.setdefault(n, []).append(pth)
+        by_path.setdefault(pth, []).append(n)
+    for pth, ns in by_path.items():
+        if len(ns) > 1:
+            if pth in conf_paths:
+                sys.exit(f'{NAMES}: {pth} has two names ({" and ".join(ns)}); remove one of the lines')
+            print(f'{NAMES}: {pth} has two names; both stay reserved', file=sys.stderr)
+    names = {}
+    for n, paths in by_name.items():
+        live = [x for x in paths if x in conf_paths]
+        if len(live) > 1:
+            sys.exit(f'{NAMES}: name {n!r} is given to {" and ".join(live)}; remove one of the lines')
+        if len(paths) > 1:      # older versions could store a name twice: keep the listed path
+            print(f'{NAMES}: name {n!r} stored for {len(paths)} paths; using it for '
+                  f'{live[0] if live else paths[-1]}', file=sys.stderr)
+        names[live[0] if live else paths[-1]] = n
+    return names, set(by_name), True
+
+
+def sources(store=False):
+    """([(name, path, optional)] in list order, names file present). A name, once derived, is kept
+    in NAMES (by `sync` only): it is part of every path the player stores, so it must not change
+    when a share is offline at the moment, or when another source is removed (a -2 suffix would
+    shift). Names of removed sources stay reserved, so a later source never takes over their paths
+    in the player (delete the line in NAMES to free one)."""
+    conf = read_conf()
+    stored, used, have_file = load_names({p for p, _ in conf})
+    res, new = [], []
+    for path, optional in conf:
+        name = stored.get(path)
+        if not name:
+            base = derive_name(path)
+            name, n = base, 2
+            while name in used:
+                name, n = f'{base}-{n}', n + 1
+            used.add(name)
+            stored[path] = name
+            new.append((name, path))
+        res.append((name, path, optional))
+    if new and store and os.geteuid() == 0:
+        tmp = f'{NAMES}.{os.getpid()}.tmp'
+        os.makedirs(os.path.dirname(NAMES), exist_ok=True)
+        try:
+            old = open(NAMES, encoding='utf-8').read()   # kept as it is: only new lines are added
+        except FileNotFoundError:
+            old = ''
+        if old and not old.endswith('\n'):
+            old += '\n'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(old + ''.join(f'{n}\t{pth}\n' for n, pth in new))
+        os.replace(tmp, NAMES)
+        have_file = True
+    return res, have_file
+
+
+def write_run(src):
+    tmp = f'{RUN}.{os.getpid()}.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        for name, path, opt in src:
+            f.write(f'{name}\t{"optional" if opt else "required"}\t{path}\n')
+    os.replace(tmp, RUN)
+
+
+def units():
+    """Instances that are loaded, or enabled (a .wants link; `list-unit-files` shows only the
+    template for those)."""
+    r = subprocess.run(['systemctl', 'list-units', '--all', '--plain', '--no-legend', 'audio-format-vfs@*.service'],
+                       capture_output=True, text=True)
+    have = {l.split()[0] for l in r.stdout.splitlines() if l.strip()}
+    for d in ('/etc/systemd/system', '/run/systemd/system'):
+        have |= {os.path.basename(x) for x in glob.glob(f'{d}/*.wants/audio-format-vfs@?*.service')}
+    return {u for u in have if u.startswith('audio-format-vfs@') and u != 'audio-format-vfs@.service'}
+
+
+def prune(src, have_names, guard=False):
+    """Stop the instances of sources no longer in the config, remove their empty mount-point folders.
+    `sync` also disables them. The guard (`prune --guard`, so a source removed without `sync` doesn't
+    retry forever) is careful, because a config caught mid-save looks like removed sources: it acts
+    only on a config unchanged for CONF_SETTLE s, never prunes to zero sources, only stops
+    (`sync` or a reboot brings a wrongly stopped instance back) and doesn't wait for the stop.
+    Returns the unit names that should run."""
+    want = {f'audio-format-vfs@{n}.service' for n, _, _ in src}
+    extra = sorted(units() - want)
+    if extra and not have_names:
+        print(f'{NAMES} is missing, but instances exist: not stopping any (their names could not be '
+              f'checked); restore the file or stop them by hand', file=sys.stderr)
+        return want
+    if guard:
+        try:
+            age = time.time() - max(os.stat(x).st_mtime for x in (CONF, NAMES) if os.path.exists(x))
+        except (OSError, ValueError):
+            return want
+        if not src or not 0 <= age or age < CONF_SETTLE:
+            return want
+    for u in extra:
+        r = subprocess.run(['systemctl', 'show', u, '-p', 'ActiveState', '-p', 'UnitFileState'],
+                           capture_output=True, text=True)
+        st = dict(l.split('=', 1) for l in r.stdout.splitlines() if '=' in l)
+        active = st.get('ActiveState') not in ('inactive', None)
+        if guard:
+            if active:
+                subprocess.run(['systemctl', 'stop', '--no-block', u], capture_output=True)
+                print('stopping', u, '(not in the config any more; run sync to disable it)')
+            continue
+        if not active and st.get('UnitFileState') != 'enabled':
+            continue                            # already stopped and disabled
+        subprocess.run(['systemctl', 'disable', '--now', u], capture_output=True)
+        subprocess.run(['systemctl', 'reset-failed', u], capture_output=True)   # no stale 'failed' entry
+        print('stopped', u, '(not in the config any more)')
+    # remove empty mount-point folders of removed sources (rmdir only; never touches a mount)
+    names = {n for n, _, _ in src}
+    mounted = mountinfo_points()
+    try:
+        entries = os.listdir(ROOT)
+    except FileNotFoundError:
+        entries = []
+    for d in entries:
+        p = os.path.join(ROOT, d)
+        if d not in names and p not in mounted:
+            try:
+                os.rmdir(p)
+                print('removed empty folder', p)
+            except OSError:
+                pass
+    return want
+
+
+def lock(wait):
+    """One prune/sync at a time (the guard skips its prune while a sync runs)."""
+    fd = open(LOCKFILE, 'w')
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except BlockingIOError:
+        return None
+    return fd
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else 'list'
+    lk = None
+    if cmd in ('sync', 'prune'):
+        if os.geteuid() != 0:
+            sys.exit(f'audio-format-vfs-sources {cmd}: must be run as root')
+        lk = lock(wait=(cmd == 'sync' or '--guard' not in sys.argv))
+        if not lk:
+            return                              # the guard's prune while a sync runs: skip
+    if cmd == 'sync' and not os.path.exists(NAMES) and units():
+        sys.exit(f'{NAMES} is missing, but instances exist: restore it (their names are part of your '
+                 f"player's paths), or stop and disable them by hand (systemctl disable --now, then "
+                 f"reset-failed) before a fresh sync")
+    src, have_names = sources(store=(cmd == 'sync'))
+    if cmd in ('list', 'sync') and os.geteuid() == 0:   # /run is root's; 'list' also works without
+        write_run(src)
+    if cmd == 'list':
+        for name, path, opt in src:
+            print(f'{name}\t{"optional" if opt else "required"}\t{path}')
+    elif cmd == 'exec':
+        if len(sys.argv) < 3:
+            sys.exit('usage: audio-format-vfs-sources exec <name>')
+        name = sys.argv[2]
+        hit = [p for n, p, _ in src if n == name]
+        if not hit:
+            sys.exit(f'audio-format-vfs-sources: no source named {name} in {CONF} (run `audio-format-vfs-sources sync` after editing it)')
+        mnt = os.path.join(ROOT, name)
+        os.makedirs(mnt, exist_ok=True)
+        if mnt not in mountinfo_points():       # closed while nothing is mounted: a player gets an
+            try:                                # error there, not an empty folder
+                os.chmod(mnt, 0)
+            except OSError:
+                pass
+        os.execv(BIN, [BIN, '-c', CONF, '--source', hit[0], mnt] + OPTS)
+    elif cmd == 'prune':
+        prune(src, have_names, '--guard' in sys.argv)
+    elif cmd == 'sync':
+        want = prune(src, have_names)
+        if not want:
+            print(f'no sources listed in {CONF}')
+        os.makedirs(ROOT, exist_ok=True)
+        failed = 0
+        for u in sorted(want):
+            r = subprocess.run(['systemctl', 'enable', '--now', u], capture_output=True, text=True)
+            if r.returncode == 0:
+                print('running', u)
+            else:
+                print('FAILED to start', u, r.stderr.strip()[-200:])
+                failed += 1
+        if failed:
+            sys.exit(f'{failed} instance(s) failed to start: see systemctl status / journalctl -u audio-format-vfs@<name>')
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == '__main__':
+    main()

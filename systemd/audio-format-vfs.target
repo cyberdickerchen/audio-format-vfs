@@ -1,0 +1,8 @@
+# All audio-format-vfs instances (audio-format-vfs@<source>.service).
+# `systemctl restart audio-format-vfs.target` restarts them all.
+[Unit]
+Description=audio-format-vfs: all sources under /mnt/audio-format-vfs
+Documentation=https://github.com/cyberdickerchen/audio-format-vfs
+
+[Install]
+WantedBy=multi-user.target

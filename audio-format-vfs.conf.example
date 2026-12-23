@@ -1,0 +1,13 @@
+# audio-format-vfs sources, one per line. Each is mounted at
+# /mnt/audio-format-vfs/<mount>-<parent>-<folder> (lower case, spaces as _) by its own instance.
+# Append new sources at the end (a name clash suffix depends on the order).
+#   source   = <path>   must be there
+#   optional = <path>   may be offline (e.g. a network share): not reported as a failure
+# then run: sudo audio-format-vfs-sources sync
+#source   = /srv/music/Lossy
+#optional = /mnt/nas/Music/More
+
+# options for every instance
+cache  = /var/cache/audio-format-vfs
+format = f32        # WAV samples for lossy sources: f32 (decoder output, recommended) or s16
+rescan = 600        # seconds between folder index rebuilds (new folders also appear when looked up)

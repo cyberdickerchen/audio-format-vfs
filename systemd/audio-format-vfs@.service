@@ -1,0 +1,40 @@
+# One audio-format-vfs instance per source folder (list: /etc/audio-format-vfs/audio-format-vfs.conf;
+# names and management: audio-format-vfs-sources). Mounted at /mnt/audio-format-vfs/%i.
+[Unit]
+Description=audio-format-vfs: Musepack/Opus/WMA/WavPack DSD as WAV/DSF (source %i)
+Documentation=https://github.com/cyberdickerchen/audio-format-vfs
+After=local-fs.target remote-fs.target
+PartOf=audio-format-vfs.target
+# never give up. (An offline source is no reason to stop: the mount then gives I/O errors.)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+CacheDirectory=audio-format-vfs
+ExecStartPre=-/bin/sh -c 'if grep -q " /mnt/audio-format-vfs/%i " /proc/self/mountinfo; then exec /bin/fusermount3 -uz /mnt/audio-format-vfs/%i; fi'
+ExecStart=/usr/local/bin/audio-format-vfs-sources exec %i
+# Type=simple counts as started at once; wait (up to 60 s) until the mount is there (read from
+# mountinfo: `mountpoint` would stat the mount and hang on a frozen daemon), so units
+# ordered after this one (your player, via a drop-in: see the README) find it mounted.
+ExecStartPost=/bin/sh -c 'for i in $(seq 60); do grep -q " /mnt/audio-format-vfs/%i " /proc/self/mountinfo && exit 0; kill -0 $$MAINPID 2>/dev/null || exit 1; sleep 1; done; exit 1'
+ExecStopPost=-/bin/sh -c 'if grep -q " /mnt/audio-format-vfs/%i " /proc/self/mountinfo; then exec /bin/fusermount3 -uz /mnt/audio-format-vfs/%i; fi'
+Restart=always
+RestartSec=10
+TimeoutStartSec=180
+TimeoutStopSec=20
+LimitNOFILE=65536
+# normal use is below 200 MB; any user may open files on the mount, so there is a limit
+MemoryMax=1G
+# it parses untrusted files as root (needed to mount for all users): keep only what that takes. No
+# option here may create a mount namespace (ProtectSystem=, PrivateTmp=, ...): the mount would be
+# invisible outside it.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
+RestrictAddressFamilies=AF_UNIX
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+Nice=-5
+
+[Install]
+WantedBy=audio-format-vfs.target
