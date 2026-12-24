@@ -38,7 +38,7 @@ if command -v cc >/dev/null && pkg-config --exists libavformat; then
 fi
 if command -v mpcenc >/dev/null; then
   ffmpeg -nostdin -v error -y -filter_complex "$SIG" -t 20 -ar 44100 -c:a pcm_s16le "$TMP/s.wav"
-  mpcenc --silent "$TMP/s.wav" "$DIR/mpc-sv8.mpc"
+  mpcenc --silent "$TMP/s.wav" "$DIR/mpc-sv8.mpc" || { echo "mpcenc failed: no Musepack file"; rm -f "$DIR/mpc-sv8.mpc"; }
 else echo "mpcenc not installed: no Musepack file"; fi
 if command -v wavpack >/dev/null && command -v cc >/dev/null; then
   cc -O2 -o "$TMP/dsd_gen" "$(dirname "$0")/dsd_gen.c" -lm

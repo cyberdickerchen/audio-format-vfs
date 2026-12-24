@@ -126,7 +126,7 @@ try:
     os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
     check("a replaced file: the old handle gets an I/O error", err(os.pread, fd, 65536, 500000) == errno.EIO)
     os.close(fd)
-    time.sleep(11)
+    time.sleep(2)
     want = subprocess.run([BIN, "--dump", f], capture_output=True).stdout
     check("a replaced file: opened again, it is the new one", cat(v) == want and want != old)
 
@@ -144,10 +144,18 @@ try:
     if shutil.which("mpcenc") and shutil.which("mpcdec"):
         run("ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=d=20", "-ar", "44100", "-ac", "2", T + "/s.wav")
         subprocess.run(["mpcenc", "--silent", "--overwrite", T + "/s.wav", T + "/s.mpc"], capture_output=True)
+    if os.path.exists(T + "/s.mpc"):            # some builds of mpcenc crash
         c = bytearray(cat(T + "/s.mpc"))
         c[len(c) // 2:len(c) // 2 + 3000] = b"\xff" * 3000
         open(SRC + "/Album/bad.mpc", "wb").write(c)
         check("a damaged Musepack file is refused", err(cat, M + "/Album/bad.wav") == errno.EIO)
+        items = b"".join((60000).to_bytes(4, "little") + bytes(4) + b"Key%d\0" % i + b"x" * 60000 for i in range(200))
+        foot = b"APETAGEX" + (2000).to_bytes(4, "little") + (len(items) + 32).to_bytes(4, "little") \
+            + (200).to_bytes(4, "little") + bytes(12)
+        open(SRC + "/Album/bigtag.mpc", "wb").write(cat(T + "/s.mpc") + items + foot)
+        shutil.copy(T + "/s.mpc", SRC + "/Album/notag.mpc")
+        more = os.stat(M + "/Album/bigtag.wav").st_size - os.stat(M + "/Album/notag.wav").st_size
+        check("an absurdly large tag is cut down", 0 < more < 300000, more)
     check("a cut WMA file is refused", err(cat, M + "/Album/cut.wav") == errno.EIO)
     check("a file that isn't what its name says is refused", err(cat, M + "/Album/notmpc.wav") == errno.EIO)
     check("a complete WMA file with a wrong packet count is not", err(cat, M + "/Album/whole.wav") == 0)
@@ -163,6 +171,26 @@ try:
             c[len(c) // 2] ^= 16
             open(SRC + "/Album/dsd.wv", "wb").write(c)
             check("damaged WavPack DSD gives an I/O error, not silence", err(cat, M + "/Album/dsd.dsf") == errno.EIO)
+            shutil.copy(T + "/d.wv", SRC + "/Album/dsdgood.wv")
+            check("intact WavPack DSD is played", err(cat, M + "/Album/dsdgood.dsf") == 0)
+            c = bytearray(cat(T + "/d.wv"))
+            c[int.from_bytes(c[4:8], "little") // 2] ^= 16
+            open(SRC + "/Album/dsdstart.wv", "wb").write(c)
+            check("damage in its first block does too, not a track without its start",
+                  err(cat, M + "/Album/dsdstart.dsf") == errno.EIO)
+
+    # ---- the cached length belongs to one size and one time, not to a combination of both
+    run("ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=d=3", "-c:a", "wmav2", T + "/w3.wma")
+    f, v = SRC + "/Album/len.wma", M + "/Album/len.wav"
+    shutil.copy(T + "/w3.wma", f)
+    os.utime(f, (1700000000, 1700000000))
+    short = len(cat(v))
+    os.unlink(f)
+    shutil.copy(T + "/w.wma", f)
+    t = os.stat(T + "/w3.wma").st_size ^ 1700000000 ^ os.stat(f).st_size
+    os.utime(f, (t, t))
+    down(), up()                                # the length is remembered on disk
+    check("a longer file never gets the length of the one before", len(cat(v)) > 2 * short)
 
     # ---- an Opus stream that announces 60 ms more than it has (as some encoders write it)
     c = bytearray(cat(SRC + "/Album/CD1/a.opus"))

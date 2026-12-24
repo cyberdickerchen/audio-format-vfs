@@ -25,7 +25,7 @@
  *        audio-format-vfs --dump <file> [s16]     write one virtual file to stdout (tests)
  */
 
-#define VERSION "0.9"
+#define VERSION "0.9.1"
 
 #define FUSE_USE_VERSION 31
 #define _GNU_SOURCE
@@ -316,13 +316,18 @@ static const char *id3_frame_for(const char *key)
 }
 
 /* ID3v2.4, UTF-8 text frames; values of one key go into one frame, NUL-separated.
- * Unknown keys become TXXX frames; "comment" is skipped. Empty result if no tags. */
+ * Unknown keys become TXXX frames; "comment" is skipped. Empty result if no tags.
+ * What doesn't fit into TAG_BYTES is left out: the result stays in memory for every file seen. */
+#define TAG_BYTES (256 * 1024)
 static void id3_build(const struct tags *tg, struct buf *out)
 {
     struct grp { const char *frame; const char *desc; struct buf vals; int nv; } *g = NULL;
     int ng = 0;
+    size_t total = 0;
     for (int i = 0; i < tg->n; i++) {
-        if (strlen(tg->t[i].val) > 65536) continue;      /* embedded pictures and other blobs: not text */
+        size_t len = strlen(tg->t[i].val) + strlen(tg->t[i].key) + 16;
+        if (len > 65536 || total + len > TAG_BYTES) continue;    /* embedded pictures and other blobs: not text */
+        total += len;
         const char *frame = id3_frame_for(tg->t[i].key), *desc = NULL;
         if (!frame) {
             if (!strcasecmp(tg->t[i].key, "comment")) continue;
@@ -483,7 +488,8 @@ static void cache_file(const char *src, const struct stat *st, const char *ext, 
 {
     unsigned h = 2166136261u;
     for (const char *c = src; *c; c++) { h ^= (unsigned char)*c; h *= 16777619u; }
-    snprintf(out, len, "%s/%08x%08x.%s", g_cache, h, (unsigned)(st->st_size ^ st->st_mtim.tv_sec), ext);
+    snprintf(out, len, "%s/%08x-%llx-%llx.%lx.%s", g_cache, h, (unsigned long long)st->st_size,
+             (unsigned long long)st->st_mtim.tv_sec, (unsigned long)st->st_mtim.tv_nsec, ext);
 }
 
 /* ---- WMA via libavformat/libavcodec */
@@ -671,12 +677,31 @@ static int64_t wma_length(const char *src, const char *op, const struct stat *st
     return total;
 }
 
+/* The library skips a damaged first block and starts at the next one, as if the track began there. */
+static int wv_start_damaged(const char *op, int64_t frames)
+{
+    WavpackHeader wh;
+    FILE *f = fopen(op, "rb");
+    unsigned char t[10];
+    long at = 0;                               /* a leading ID3v2 tag is allowed */
+    if (f && fread(t, 1, 10, f) == 10 && !memcmp(t, "ID3", 3))
+        at = 10 + ((t[6] & 127L) << 21 | (t[7] & 127L) << 14 | (t[8] & 127L) << 7 | (t[9] & 127L));
+    int ok = f && !fseek(f, at, SEEK_SET) && fread(&wh, 1, sizeof wh, f) == sizeof wh && !memcmp(wh.ckID, "wvpk", 4);
+    if (f) fclose(f);
+    if (!ok) return 0;                         /* starts with something else: not judged */
+    WavpackLittleEndianToNative(&wh, "4LS2LLLLL");
+    return GET_BLOCK_INDEX(wh) != 0 || GET_TOTAL_SAMPLES(wh) != frames;
+}
+
 static pthread_mutex_t g_initmu = PTHREAD_MUTEX_INITIALIZER;   /* first libmpcdec init builds shared tables */
+
+static _Thread_local int t_hopeless;         /* see FAILED_RETRY */
 
 /* src is the file's name (it gives the format), op the path to open: /proc/self/fd/<n> of the file the
  * caller has opened and checked, so a file swapped in under that name is never read. */
 static struct info *probe(const char *src, const char *op)
 {
+    t_hopeless = 0;
     struct tags tg = { 0 };
     struct info *in = calloc(1, sizeof *in);
     if (ends_with(src, ".mpc")) {
@@ -704,7 +729,11 @@ static struct info *probe(const char *src, const char *op)
     } else if (ends_with(src, ".opus")) {
         int err = 0;
         OggOpusFile *of = op_open_file(op, &err);
-        if (!of) { logmsg("audio-format-vfs: opus open %s: error %d", src, err); free(in); return NULL; }
+        if (!of) {
+            logmsg("audio-format-vfs: opus open %s: error %d", src, err);
+            t_hopeless = err != OP_EREAD && err != OP_EFAULT;      /* not a read error or out of memory */
+            free(in); return NULL;
+        }
         in->kind = K_OPUS_WAV;
         in->channels = op_channel_count(of, -1);
         for (int i = 0; i < op_link_count(of); i++)      /* chained streams: one WAV has one layout */
@@ -775,6 +804,10 @@ static struct info *probe(const char *src, const char *op)
         in->frames = WavpackGetNumSamples64(w);
         WavpackCloseFile(w);
         if (in->frames <= 0) { free(in); return NULL; }
+        if (wv_start_damaged(op, in->frames)) {
+            logmsg("audio-format-vfs: refused damaged WavPack file (its first block can't be used): %s", src);
+            free(in); return NULL;
+        }
         ape_read(op, &tg);
         if (build_dsf(in, &tg)) { logmsg("audio-format-vfs: no DSF layout for %d ch: %s", in->channels, src); tags_free(&tg); free(in); return NULL; }
     } else {
@@ -971,8 +1004,10 @@ static struct fdpath fd_path(int fd)
 }
 
 /* In-memory info cache, keyed by source path; entries are checked against size + mtime. */
-struct centry { char *path; off_t size; struct timespec mtime; struct info *info; int checked; time_t failed; struct centry *next; };
+struct centry { char *path; off_t size; struct timespec mtime; struct info *info; int checked, hopeless; time_t failed; struct centry *next; };
 #define FAILED_RETRY 30     /* s: a file that could not be opened is not probed again before that */
+/* Set by probe() when only another version of the file could help. Trying again would also cost memory
+ * each time: libopusfile 0.12 leaks the tags of a chained stream that it then can't open. */
 
 static time_t mono(void)
 {
@@ -1009,7 +1044,7 @@ static struct info *get_info(const char *src, const struct stat *st, int fd, int
     unsigned b = hash_str(src) % CBUCKETS;
     pthread_mutex_lock(&g_cmu);
     struct centry *e = find_entry(b, src, st);
-    if (e && (e->info || mono() - e->failed < FAILED_RETRY)) {
+    if (e && (e->info || e->hopeless || mono() - e->failed < FAILED_RETRY)) {
         struct info *in = e->info;
         if (checked) *checked = &e->checked;
         pthread_mutex_unlock(&g_cmu);
@@ -1032,7 +1067,7 @@ static struct info *get_info(const char *src, const struct stat *st, int fd, int
         g_ctab[b] = e;
     }
     if (e->info) info_free(in);                /* another thread was first: keep the one in use */
-    else { e->info = in; e->failed = mono(); }
+    else { e->info = in; e->failed = mono(); e->hopeless = !in && t_hopeless; }
     in = e->info;
     if (checked) *checked = &e->checked;
     pthread_mutex_unlock(&g_cmu);
@@ -1228,7 +1263,8 @@ static int opus_load(struct handle *h, int64_t sample)
             int64_t at = seg - OPUS_WARMUP;
             /* op_pcm_seek() keeps the decoder state when the target is less than 90 ms ahead: start over
              * then, or the bytes would depend on what was read before */
-            if (at >= h->pos && at - h->pos <= 90 * 48 && op_pcm_seek(h->of, 0)) return -EIO;
+            int64_t tell = op_pcm_tell(h->of);       /* its own position: h->pos differs in a damaged file */
+            if (at >= tell && at - tell <= 90 * 48 && op_pcm_seek(h->of, 0)) return -EIO;
             if (op_pcm_seek(h->of, at)) return -EIO;
             for (int64_t left = OPUS_WARMUP; left > 0;) {
                 int k = op_read_float(h->of, h->tmp, (int)(left < FBUF_SAMPLES ? left : FBUF_SAMPLES) * ch, NULL);
@@ -2315,7 +2351,7 @@ static void *fs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
     cfg->ac_attr_timeout_set = 1; /* judged at every open, not up to 10 s later */
     cfg->ac_attr_timeout = 0;
     cfg->auto_cache = 1;          /* page cache dropped when size/mtime change */
-    cfg->attr_timeout = 10;
+    cfg->attr_timeout = 1;       /* a replaced file is read with its old length for as long as this */
     cfg->entry_timeout = 10;
     cfg->negative_timeout = 0;    /* never cache "not found": a folder that comes back must be found at once */
     pthread_t t;

@@ -295,6 +295,15 @@ def lock(wait):
     return fd
 
 
+def reachable(path):
+    """Is it a folder? Asked in a child process, because a dead network share can hang."""
+    p = subprocess.Popen(['test', '-d', path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        return p.wait(timeout=5) == 0
+    except subprocess.TimeoutExpired:
+        return False
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else 'list'
     lk = None
@@ -344,6 +353,9 @@ def main():
             else:
                 print('FAILED to start', u, r.stderr.strip()[-200:])
                 failed += 1
+        for name, path, opt in src:
+            if not opt and not reachable(path):
+                print(f'warning: {path} is not there now; {ROOT}/{name} gives I/O errors until it is')
         if failed:
             sys.exit(f'{failed} instance(s) failed to start: see systemctl status / journalctl -u audio-format-vfs@<name>')
     else:

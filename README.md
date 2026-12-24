@@ -18,7 +18,7 @@ Tags, cover images and PDF booklets come along, and seeking works as in any othe
 It is meant for formats that can't be turned into FLAC without loss. APE, TTA and WavPack with PCM audio can:
 convert those once and be done.
 
-**Version 0.9** is the first public release. See [what it has been tested with](#what-it-has-been-tested-with).
+This is version 0.9.1. See [what it has been tested with](#what-it-has-been-tested-with).
 
 ## Installation
 
@@ -26,7 +26,7 @@ Debian 13, Ubuntu 24.04 or newer. FFmpeg 6 or later is needed, so Debian 12 is t
 
 ```sh
 # to build
-sudo apt install build-essential pkg-config libfuse3-dev libmpcdec-dev libwavpack-dev \
+sudo apt install git build-essential pkg-config libfuse3-dev libmpcdec-dev libwavpack-dev \
                  libopusfile-dev libavcodec-dev libavformat-dev libavutil-dev
 # to run
 sudo apt install fuse3 musepack-tools python3
@@ -40,7 +40,7 @@ To try it without installing anything, mount a folder by hand:
 
 ```sh
 mkdir /tmp/view
-./audio-format-vfs --source ~/Music/Musepack /tmp/view -f        # stays in the foreground
+./audio-format-vfs --source ~/Music/Musepack /tmp/view -f -o ro  # stays in the foreground
 fusermount3 -u /tmp/view                                         # in another terminal, to end it
 ```
 
@@ -120,14 +120,19 @@ them with the reason:
 journalctl -u 'audio-format-vfs@*' | grep -E 'refused|open|DSF layout'
 ```
 
-Musepack and WMA have no checksum over the audio, so some damage goes unnoticed, and a cut Opus file just plays
-shorter. The results are kept in the `cache` folder. If a good file is refused, for example after an update of the
+Musepack and WMA have no checksum over the audio, so some damage goes unnoticed. A cut Opus file just plays shorter, and
+one with damage at the very beginning starts a moment late. The results are kept in the `cache` folder. If a good file is refused, for example after an update of the
 decoder, delete the files in there and restart the target.
 
 **It is still lossy.** Many programs will label these tracks "WAV" or "lossless". If yours has tags or collections,
 marking the albums with their real format helps you find them again when a better edition turns up.
 
-**Changed files.** A file that is replaced while it is being played gives an error until it is opened again.
+**Changed files.** A file that is replaced while it is being played gives an error until it is opened again. For about
+a second after the replacement, the old length may still be shown.
+
+**Only these four formats are shown.** Anything else (FLAC, MP3, WavPack with PCM audio, …) is left out, so if a folder is
+mixed, keep the original in your library too. If two files differ only in the extension (`01.mpc`, `01.opus`), one of them
+is shown.
 
 ## Who can read the files
 
@@ -186,6 +191,7 @@ folders below it (`Album/CD1`), for programs that only look next to the tracks.
 
 ## Limitations
 
+- Tags are cut off at 256 KB per file.
 - WAV files end at 4 GiB: about 3.4 hours of 44.1 kHz stereo as float, twice that as `s16`. Longer files are refused.
 - DSF has no layout for more than 6 channels, 5 channels with LFE, or 3 channels without a centre.
 - Folders with many thousands of files are slow to list, above all on network shares. Many folders are no problem.
